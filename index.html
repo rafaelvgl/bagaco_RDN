@@ -620,6 +620,12 @@ color:var(--danger);
 #tabProjecao table.hist .pos{
 color:var(--ok);
 }
+#tabProjecao #histWrap{
+overflow-x:auto;
+}
+#tabProjecao table.hist td.ger{
+font-weight:600;white-space:nowrap;
+}
 #tabProjecao .hist-empty{
 font-size:12px;color:var(--text-dim);text-align:center;padding:14px 0;
 }
@@ -1191,7 +1197,7 @@ table.ktab td.strong{color:var(--text);font-weight:600;}
           <div class="label" style="margin:0;">Histórico de lançamentos (compartilhado)</div>
           <button type="button" class="btn-ghost" id="btnAtualizarHist">Atualizar</button>
         </div>
-        <div class="sign-hint" style="margin:0 0 8px;">Turnos em ordem cronológica do dia: <b>C</b> (00:00–06:59) · <b>A</b> (07:00–15:20) · <b>B</b> (15:21–23:40)</div>
+        <div class="sign-hint" style="margin:0 0 8px;">Turnos em ordem cronológica do dia: <b>C</b> (00:00–06:59) · <b>A</b> (07:00–15:20) · <b>B</b> (15:21–23:40)<br><b>Gerado</b> = saldo das conchas dos 3 turnos × 1,4 t (sobra − consumo da usina) · <b>Recebido</b> = bagaço de outras unidades · <b>Total</b> = gerado + recebido</div>
         <div id="histWrap"><div class="hist-empty">Carregando…</div></div>
       </div>
 
@@ -2101,7 +2107,7 @@ function renderHistorico(byDate){
   const dates = Array.from(allDates).sort().reverse().slice(0, 21);
   if(!dates.length){ histWrap.innerHTML = '<div class="hist-empty">Nenhum lançamento registrado ainda.</div>'; return; }
   const temEstimativa = Object.keys(estimado).length > 0;
-  let html = `<table class="hist"><thead><tr><th>Data</th><th>C</th><th>A</th><th>B</th><th>Recebido</th><th>Total (t)</th>${temEstimativa ? '<th>Estoque estimado</th>' : ''}</tr></thead><tbody>`;
+  let html = `<table class="hist"><thead><tr><th>Data</th><th>C</th><th>A</th><th>B</th><th title="Saldo das conchas dos 3 turnos × 1,4 t: sobra − consumo da usina">Gerado (t)</th><th>Recebido (t)</th><th>Total (t)</th>${temEstimativa ? '<th>Estoque estimado</th>' : ''}</tr></thead><tbody>`;
   dates.forEach(d=>{
     const day = byDate[d] || {};
     let totalT = 0;
@@ -2112,6 +2118,11 @@ function renderHistorico(byDate){
       return `<span class="${r.conchas<0?'neg':'pos'}">${fmtSigned(r.conchas)}</span>`;
     };
     const cellA = cell('A'), cellB = cell('B'), cellC = cell('C');
+    const temTurno = ['A','B','C'].some(k=> day[k]);
+    const geradoT = totalT;
+    const gerCell = temTurno
+      ? `<span class="${geradoT<0?'neg':'pos'}">${fmtSigned(Math.round(geradoT))} t</span>`
+      : '<span style="color:var(--text-dim)">—</span>';
     const recebidoT = recebidoDia(day, d);
     totalT += recebidoT;
     const imp = recebByDate[d];
@@ -2123,7 +2134,7 @@ function renderHistorico(byDate){
     const estCell = temEstimativa
       ? `<td class="tot">${estimado[d] !== undefined ? fmt(estimado[d],0) + ' t' : '<span style="color:var(--text-dim)">—</span>'}</td>`
       : '';
-    html += `<tr${isHoje ? ' style="background:rgba(255,122,69,0.06);"' : ''}><td class="date">${dd}/${m}/${y}${isHoje ? ' <span style="color:var(--ember);font-size:10px;">(hoje)</span>' : ''}</td><td>${cellC}</td><td>${cellA}</td><td>${cellB}</td><td class="pos">${recebCell}</td><td class="tot">${fmtSigned(Math.round(totalT))} t</td>${estCell}</tr>`;
+    html += `<tr${isHoje ? ' style="background:rgba(255,122,69,0.06);"' : ''}><td class="date">${dd}/${m}/${y}${isHoje ? ' <span style="color:var(--ember);font-size:10px;">(hoje)</span>' : ''}</td><td>${cellC}</td><td>${cellA}</td><td>${cellB}</td><td class="ger">${gerCell}</td><td class="pos">${recebCell}</td><td class="tot">${fmtSigned(Math.round(totalT))} t</td>${estCell}</tr>`;
   });
   html += '</tbody></table>';
   histWrap.innerHTML = html;
