@@ -620,6 +620,26 @@ color:var(--danger);
 #tabProjecao table.hist .pos{
 color:var(--ok);
 }
+#tabProjecao .med-tag{
+display:inline-block;font-size:9px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;
+color:#c792ea;border:1px solid #c792ea;border-radius:3px;padding:0 4px;margin-left:4px;vertical-align:middle;
+}
+#tabProjecao .med-sub{
+font-size:10px;color:var(--text-dim);font-weight:400;white-space:nowrap;
+}
+#tabProjecao .med-del{
+background:none;border:none;color:var(--text-dim);cursor:pointer;font-size:14px;padding:0 4px;
+}
+#tabProjecao .med-del:hover{color:var(--danger);}
+#tabProjecao #medLista{
+overflow-x:auto;
+}
+#tabProjecao table.hist.medt{
+font-size:11px;
+}
+#tabProjecao table.hist.medt th,#tabProjecao table.hist.medt td{
+padding:5px 4px;
+}
 #tabProjecao #histWrap{
 overflow-x:auto;
 }
@@ -1040,7 +1060,7 @@ table.ktab td.strong{color:var(--text);font-weight:600;}
         <div class="group-title">Estoque</div>
         <div class="label">Estoque atual</div>
         <input type="number" id="estoqueAtual" value="2000" min="0" step="10">
-        <div class="unit">toneladas (t) — preenchido automaticamente pela estimativa de hoje, se houver uma medição-âncora abaixo</div>
+        <div class="unit">toneladas (t) — preenchido automaticamente pela estimativa de hoje, se houver medição de estoque (drone) abaixo</div>
       </div>
 
       <div class="group">
@@ -1056,13 +1076,18 @@ table.ktab td.strong{color:var(--text);font-weight:600;}
       </div>
 
       <div class="group">
-        <div class="group-title" style="color:#c792ea;">Medição de estoque (ponto de partida)</div>
+        <div class="group-title" style="color:#c792ea;">Medições de estoque (drone)</div>
         <div class="label">Estoque medido</div>
-        <input type="number" id="estoqueAncoraValor" min="0" step="10" placeholder="ex.: 1300">
+        <input type="number" id="medValor" min="0" step="1" placeholder="ex.: 1300">
         <div class="unit">toneladas (t)</div>
         <div class="label" style="margin-top:12px;">Data da medição</div>
-        <input type="date" id="estoqueAncoraData">
-        <div class="unit">Fica congelado até você digitar uma nova medição. A tabela de histórico calcula o estoque estimado dia a dia a partir daqui, somando os lançamentos de conchas registrados.</div>
+        <input type="date" id="medData">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
+          <button type="button" class="btn-main" id="btnSalvarMedicao">Salvar medição</button>
+        </div>
+        <div class="save-status" id="medStatus"></div>
+        <div class="unit">Todas as medições ficam guardadas no banco. No dia da medição vale o estoque medido, que substitui o saldo calculado (as conchas e recebimentos desse dia não são somados de novo). Dali em diante o estoque segue somando conchas e recebimentos até a próxima medição. Lançar, corrigir ou apagar uma medição recalcula na hora todos os dias seguintes.</div>
+        <div id="medLista" style="margin-top:10px;"></div>
       </div>
 
       <div class="group">
@@ -1723,8 +1748,8 @@ const els = {
   estoqueAtual: document.getElementById('estoqueAtual'),
   estoqueMax: document.getElementById('estoqueMax'),
   estoqueMin: document.getElementById('estoqueMin'),
-  estoqueAncoraValor: document.getElementById('estoqueAncoraValor'),
-  estoqueAncoraData: document.getElementById('estoqueAncoraData'),
+  medValor: document.getElementById('medValor'),
+  medData: document.getElementById('medData'),
   conchasA: document.getElementById('conchasA'),
   conchasB: document.getElementById('conchasB'),
   conchasC: document.getElementById('conchasC'),
@@ -2079,25 +2104,78 @@ function netDia(day, d){
   return net + recebidoDia(day, d);
 }
 
+// ---- Medições de estoque (drone): coleção "medicoes", um documento por data ----
+let medicoes = {};            // data -> { data, toneladas, fonte }
+let medicoesCarregadas = false;
+let legacyAncora = null;      // medição única antiga, guardada em parametros/config
+let ancoraMigrada = false;
+let ajustesMed = {};          // data -> { medido, calculado } (calculado = saldo antes da medição)
+
+function medicoesEfetivas(){
+  const m = Object.assign({}, medicoes);
+  if(legacyAncora && !ancoraMigrada && !m[legacyAncora.data])
+    m[legacyAncora.data] = { data: legacyAncora.data, toneladas: legacyAncora.valor, fonte: 'medição anterior' };
+  return m;
+}
+
+// leva a medição antiga (parâmetros) para a coleção "medicoes", uma única vez
+async function migrarAncora(){
+  if(!FB_READY || !medicoesCarregadas || !legacyAncora || ancoraMigrada) return;
+  ancoraMigrada = true;
+  try{
+    if(!medicoes[legacyAncora.data]){
+      await db.collection('medicoes').doc(legacyAncora.data).set({
+        data: legacyAncora.data, toneladas: legacyAncora.valor, fonte: 'medição anterior',
+        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+      });
+    }
+    await parametrosRef.set({ ancoraMigrada: true }, { merge: true });
+  }catch(e){ console.error(e); ancoraMigrada = false; }
+}
+
 function computeEstoqueEstimado(byDate){
-  const ancoraData = els.estoqueAncoraData.value;
-  const ancoraValorStr = els.estoqueAncoraValor.value;
-  if(!ancoraData || ancoraValorStr === '') return {};
-  const ancoraValor = parseFloat(ancoraValorStr) || 0;
+  const meds = medicoesEfetivas();
+  const datas = Object.keys(meds).sort();
+  ajustesMed = {};
+  if(!datas.length) return {};
   const hoje = todayStr();
-  const fim = hoje > ancoraData ? hoje : ancoraData;
-  const dias = dateRange(ancoraData, fim); // ordem crescente
+  const ultimaMed = datas[datas.length-1];
+  const fim = hoje > ultimaMed ? hoje : ultimaMed;
+  const dias = dateRange(datas[0], fim); // ordem crescente
   const est = {};
-  let running = ancoraValor;
+  let running = null;
   dias.forEach(d=>{
-    if(d === ancoraData){
-      running = ancoraValor; // dia da medição: usa o valor medido, sem somar lançamentos desse dia
+    const calculado = running === null ? null : running + netDia(byDate[d] || {}, d);
+    if(meds[d]){
+      running = Number(meds[d].toneladas) || 0;   // a medição substitui o saldo calculado neste dia
+      ajustesMed[d] = { medido: running, calculado };
     } else {
-      running += netDia(byDate[d] || {}, d);
+      running = calculado;
     }
     est[d] = running;
   });
   return est;
+}
+
+function renderMedicoes(){
+  const el = document.getElementById('medLista');
+  if(!el) return;
+  const meds = medicoesEfetivas();
+  const datas = Object.keys(meds).sort().reverse().slice(0, 12);
+  if(!datas.length){ el.innerHTML = '<div class="hist-empty">Nenhuma medição lançada ainda.</div>'; return; }
+  let h = '<table class="hist medt"><thead><tr><th>Data</th><th>Medido</th><th>Ajuste</th><th></th></tr></thead><tbody>';
+  datas.forEach(d=>{
+    const [y,m,dd] = d.split('-');
+    const a = ajustesMed[d] || {};
+    const med = Number(meds[d].toneladas) || 0;
+    const calc = a.calculado;
+    const aj = calc === null || calc === undefined ? null : med - calc;
+    h += `<tr><td class="date">${dd}/${m}/${y.slice(2)}</td><td class="tot">${fmt(med,0)} t</td>`
+       + `<td>${aj === null ? '<span style="color:var(--text-dim)">—</span>' : `<span class="${aj<0?'neg':'pos'}">${fmtSigned(Math.round(aj))} t</span><div class="med-sub">calc. ${fmt(calc,0)} t</div>`}</td>`
+       + `<td>${medicoes[d] ? `<button type="button" class="med-del" data-med="${d}" title="Apagar medição">×</button>` : ''}</td></tr>`;
+  });
+  h += '</tbody></table><div class="unit">Ajuste = medido − calculado pelas conchas e recebimentos desde a medição anterior.</div>';
+  el.innerHTML = h;
 }
 
 function renderHistorico(byDate){
@@ -2105,7 +2183,7 @@ function renderHistorico(byDate){
   syncEstoqueAtualComEstimativa(estimado);
   const allDates = new Set([...Object.keys(byDate), ...Object.keys(estimado), ...Object.keys(recebByDate)]);
   const dates = Array.from(allDates).sort().reverse().slice(0, 21);
-  if(!dates.length){ histWrap.innerHTML = '<div class="hist-empty">Nenhum lançamento registrado ainda.</div>'; return; }
+  if(!dates.length){ histWrap.innerHTML = '<div class="hist-empty">Nenhum lançamento registrado ainda.</div>'; renderMedicoes(); return; }
   const temEstimativa = Object.keys(estimado).length > 0;
   let html = `<table class="hist"><thead><tr><th>Data</th><th>C</th><th>A</th><th>B</th><th title="Saldo das conchas dos 3 turnos × 1,4 t: sobra − consumo da usina">Gerado (t)</th><th>Recebido (t)</th><th>Total (t)</th>${temEstimativa ? '<th>Estoque estimado</th>' : ''}</tr></thead><tbody>`;
   dates.forEach(d=>{
@@ -2131,13 +2209,17 @@ function renderHistorico(byDate){
       : '<span style="color:var(--text-dim)">—</span>';
     const [y,m,dd] = d.split('-');
     const isHoje = d === todayStr();
-    const estCell = temEstimativa
-      ? `<td class="tot">${estimado[d] !== undefined ? fmt(estimado[d],0) + ' t' : '<span style="color:var(--text-dim)">—</span>'}</td>`
-      : '';
+    const aj = ajustesMed[d];
+    const estTxt = estimado[d] !== undefined && estimado[d] !== null
+      ? fmt(estimado[d],0) + ' t' + (aj ? '<span class="med-tag">drone</span>'
+          + (aj.calculado !== null ? `<div class="med-sub">calc. ${fmt(aj.calculado,0)} t · ajuste ${fmtSigned(Math.round(aj.medido - aj.calculado))} t</div>` : '') : '')
+      : '<span style="color:var(--text-dim)">—</span>';
+    const estCell = temEstimativa ? `<td class="tot">${estTxt}</td>` : '';
     html += `<tr${isHoje ? ' style="background:rgba(255,122,69,0.06);"' : ''}><td class="date">${dd}/${m}/${y}${isHoje ? ' <span style="color:var(--ember);font-size:10px;">(hoje)</span>' : ''}</td><td>${cellC}</td><td>${cellA}</td><td>${cellB}</td><td class="ger">${gerCell}</td><td class="pos">${recebCell}</td><td class="tot">${fmtSigned(Math.round(totalT))} t</td>${estCell}</tr>`;
   });
   html += '</tbody></table>';
   histWrap.innerHTML = html;
+  renderMedicoes();
 }
 
 function recomputeMedia(){
@@ -2182,7 +2264,7 @@ function applyLancamentoFields(){
 }
 
 if(FB_READY){
-  db.collection('lancamentos').orderBy('data','desc').limit(90)
+  db.collection('lancamentos').orderBy('data','desc').limit(400)
     .onSnapshot(snap=>{
       const byDate = {};
       snap.forEach(doc=>{
@@ -2218,6 +2300,17 @@ if(FB_READY){
     }, err=>{
       console.error(err);
     });
+
+  // medições de estoque (drone): cada nova medição recalcula o estoque dela em diante
+  db.collection('medicoes').orderBy('data','desc').limit(200)
+    .onSnapshot(snap=>{
+      const m = {};
+      snap.forEach(doc=>{ const r = doc.data(); if(r && r.data) m[r.data] = r; });
+      medicoes = m;
+      medicoesCarregadas = true;
+      migrarAncora();
+      renderHistorico(lastByDate);
+    }, err=>{ console.error(err); });
 } else {
   histWrap.innerHTML = '<div class="hist-empty">Configure o Firebase para ver o histórico compartilhado.</div>';
 }
@@ -2237,8 +2330,10 @@ function applyParametros(p){
   setIfNotFocused(els.carretas, p.carretasDia);
   setIfNotFocused(els.densidade, p.densidadeCarreta);
   setIfNotFocused(janelaEl, p.mediaMovelDias);
-  if(p.estoqueAncoraValor !== undefined) setIfNotFocused(els.estoqueAncoraValor, p.estoqueAncoraValor);
-  if(p.estoqueAncoraData) setIfNotFocused(els.estoqueAncoraData, p.estoqueAncoraData);
+  ancoraMigrada = !!p.ancoraMigrada || ancoraMigrada;
+  legacyAncora = (p.estoqueAncoraData && p.estoqueAncoraValor !== undefined && p.estoqueAncoraValor !== null)
+    ? { data: p.estoqueAncoraData, valor: Number(p.estoqueAncoraValor) } : null;
+  migrarAncora();
   recalc();
   recomputeMedia();
   renderHistorico(lastByDate);
@@ -2263,8 +2358,6 @@ function scheduleSaveParametros(){
         carretasDia: parseFloat(els.carretas.value) || 0,
         densidadeCarreta: parseFloat(els.densidade.value) || 0,
         mediaMovelDias: parseInt(janelaEl.value) || 3,
-        estoqueAncoraValor: els.estoqueAncoraValor.value === '' ? null : parseFloat(els.estoqueAncoraValor.value),
-        estoqueAncoraData: els.estoqueAncoraData.value || null,
         updatedAt: firebase.firestore.FieldValue.serverTimestamp()
       }, { merge: true });
       setStatus('Parâmetros salvos ✓', 'ok');
@@ -2272,11 +2365,35 @@ function scheduleSaveParametros(){
     }catch(e){ console.error(e); setStatus('Erro ao salvar parâmetros', 'err'); }
   }, 700);
 }
-[els.estoqueAtual, els.estoqueMax, els.estoqueMin, els.carretas, els.densidade, janelaEl, els.estoqueAncoraValor, els.estoqueAncoraData].forEach(el=>{
+[els.estoqueAtual, els.estoqueMax, els.estoqueMin, els.carretas, els.densidade, janelaEl].forEach(el=>{
   el.addEventListener('change', scheduleSaveParametros);
 });
-document.getElementById('estoqueAncoraValor').addEventListener('input', ()=> renderHistorico(lastByDate));
-document.getElementById('estoqueAncoraData').addEventListener('input', ()=> renderHistorico(lastByDate));
+// ---- Salvar / apagar medição de estoque (drone) ----
+function medMsg(t, cls){ const e = document.getElementById('medStatus'); e.textContent = t; e.className = 'save-status' + (cls ? ' ' + cls : ''); }
+if(!els.medData.value) els.medData.value = todayStr();
+document.getElementById('btnSalvarMedicao').addEventListener('click', async ()=>{
+  if(!FB_READY){ medMsg('Firebase não configurado', 'err'); return; }
+  const d = els.medData.value, v = parseFloat(els.medValor.value);
+  if(!d){ medMsg('Informe a data da medição', 'err'); return; }
+  if(!(v >= 0)){ medMsg('Informe o estoque medido em toneladas', 'err'); return; }
+  const [y,m,dd] = d.split('-');
+  const existe = !!medicoes[d];
+  if(existe && !confirm('Já existe medição em ' + dd + '/' + m + ' (' + fmt(Number(medicoes[d].toneladas)||0,0) + ' t). Substituir por ' + fmt(v,0) + ' t?')) return;
+  try{
+    medMsg('Salvando…');
+    await db.collection('medicoes').doc(d).set({ data: d, toneladas: v, fonte: 'drone', updatedAt: firebase.firestore.FieldValue.serverTimestamp() });
+    els.medValor.value = '';
+    medMsg('Medição de ' + dd + '/' + m + (existe ? ' atualizada' : ' salva') + ' ✓ Estoque recalculado a partir dessa data.', 'ok');
+  }catch(e){ console.error(e); medMsg('Erro ao salvar a medição', 'err'); }
+});
+document.getElementById('medLista').addEventListener('click', async ev=>{
+  const b = ev.target.closest('.med-del');
+  if(!b || !FB_READY) return;
+  const d = b.dataset.med, [y,m,dd] = d.split('-');
+  if(!confirm('Apagar a medição de ' + dd + '/' + m + '? O estoque desses dias passa a ser calculado pela medição anterior.')) return;
+  try{ await db.collection('medicoes').doc(d).delete(); medMsg('Medição de ' + dd + '/' + m + ' apagada.', 'ok'); }
+  catch(e){ console.error(e); medMsg('Erro ao apagar a medição', 'err'); }
+});
 
 // ---- Backup e padronização do histórico (massa fixa 1,4 t) ----
 async function lerTodosLancamentos(){
