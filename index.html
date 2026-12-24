@@ -1086,7 +1086,7 @@ table.ktab td.strong{color:var(--text);font-weight:600;}
           <button type="button" class="btn-main" id="btnSalvarMedicao">Salvar medição</button>
         </div>
         <div class="save-status" id="medStatus"></div>
-        <div class="unit">Todas as medições ficam guardadas no banco. No dia da medição vale o estoque medido, que substitui o saldo calculado (as conchas e recebimentos desse dia não são somados de novo). Dali em diante o estoque segue somando conchas e recebimentos até a próxima medição. Lançar, corrigir ou apagar uma medição recalcula na hora todos os dias seguintes.</div>
+        <div class="unit">Todas as medições ficam guardadas no banco. No dia da medição vale o estoque medido, que substitui o saldo calculado (as conchas, os recebimentos e os envios desse dia não são contados de novo). Dali em diante o estoque segue somando conchas e recebimentos e descontando os envios até a próxima medição. Lançar, corrigir ou apagar uma medição recalcula na hora todos os dias seguintes.</div>
         <div id="medLista" style="margin-top:10px;"></div>
       </div>
 
@@ -1143,7 +1143,8 @@ table.ktab td.strong{color:var(--text);font-weight:600;}
           <div class="concha-name" style="--cl-color:#8fd6e8;">B</div>
           <input type="number" id="fornB" value="0" min="0" step="1" inputmode="numeric">
         </div>
-        <div class="sign-hint">toneladas enviadas (saída) para outras unidades, descontadas direto do saldo do dia</div>
+        <div class="sign-hint" id="envioRegistro" style="color:var(--steam);"></div>
+        <div class="sign-hint">toneladas enviadas (saída) para outras unidades, descontadas direto do saldo do dia (se o dia tiver envios importados por nota, o total importado vale no lugar)</div>
 
         <button type="button" class="btn-primary" id="btnRegistrar">Registrar lançamento</button>
         <div class="save-status" id="saveStatus"></div>
@@ -1255,6 +1256,22 @@ table.ktab td.strong{color:var(--text);font-weight:600;}
           <button type="button" class="btn-ghost" id="btnZerarRecebTurno" style="color:#ff6b6b;border-color:#ff6b6b;">Zerar recebimentos digitados nos turnos</button>
         </div>
         <div class="st" id="recebStatus"></div>
+      </div>
+
+      <div class="hist-card">
+        <div class="hist-head">
+          <div class="label" style="margin:0;">Importar envios para outras unidades</div>
+        </div>
+        <div id="envioAtual" class="hint-txt" style="margin-bottom:8px;"></div>
+        <p class="hint-txt">Cole uma linha por nota fiscal, separada por tabulação: <b>data · NF · origem · destino · placa · toneladas</b> (ex.: <b>14/12/2026 ⇥ 123456 ⇥ RDN ⇥ CGA ⇥ ABC-1D23 ⇥ 28,50</b>). A linha de cabeçalho é opcional e a data pode vir como DD/MM/AAAA ou AAAA-MM-DD. Só entram notas com origem <b>RDN</b>, que são as que saem deste estoque. Importar de novo a mesma NF sobrescreve o registro anterior, sem duplicar. Quando um dia tem envios importados, o total das notas é descontado do saldo no lugar dos campos de fornecimento por turno.</p>
+        <textarea class="txt-in" id="envioTexto" rows="7" placeholder="Data&#9;NF&#9;Origem&#9;Destino&#9;Placa&#9;Toneladas&#10;14/12/2026&#9;123456&#9;RDN&#9;CGA&#9;ABC-1D23&#9;28,50"></textarea>
+        <div class="row-actions">
+          <button type="button" class="btn-main" id="btnImportarEnvio">Importar envios</button>
+          <button type="button" class="btn-ghost" id="btnBackupEnvio">Exportar backup dos envios</button>
+          <button type="button" class="btn-ghost" id="btnApagarEnvio" style="color:#ff6b6b;border-color:#ff6b6b;">Apagar todos os envios</button>
+        </div>
+        <div class="st" id="envioStatus"></div>
+        <div id="envioLista" style="margin-top:10px;max-height:340px;overflow:auto;"></div>
       </div>
 
     </div>
@@ -1425,7 +1442,8 @@ function normDateStr(s){
   }
   if(!out) return null;
   const d = new Date(out + 'T00:00:00');
-  return isNaN(d.getTime()) ? null : out;
+  // 31/02 viraria 03/03 no JavaScript; data que não existe no calendário é recusada
+  return isNaN(d.getTime()) || d.getDate() !== Number(out.slice(8)) ? null : out;
 }
 function todayISO(){
   const d = new Date();
@@ -1898,6 +1916,8 @@ let mediaEntrada = null;      // t/dia, calculada a partir do histórico (Fireba
 let mediaDiasUsados = 0;
 let lastResumo = null;
 let recebByDate = {};         // data -> { total, nfs } importados da coleção "recebimentos"
+let envioByDate = {};         // data -> { total, nfs, destinos } importados da coleção "envios"
+let enviosRows = [];          // uma linha por nota fiscal de envio
 
 function recalc(){
   const estoqueAtual = parseFloat(els.estoqueAtual.value) || 0;
@@ -2073,15 +2093,17 @@ function syncEstoqueAtualComEstimativa(estimado){
 }
 
 // nomes das unidades de origem (código importado -> nome); códigos novos aparecem como vieram
-const NOMES_UNIDADE = { TRC:'Terra Rica' };
+const NOMES_UNIDADE = { TRC:'Terra Rica', CGA:'Cidade Gaúcha' };
 function nomeUnidade(c){ return NOMES_UNIDADE[c] || c; }
 // texto com a(s) unidade(s) que forneceram bagaço no dia
-function origensTxt(imp, comT){
-  if(!imp || !imp.origens) return '';
-  const ks = Object.keys(imp.origens);
+function origensTxt(imp, comT){ return imp ? unidadesTxt(imp.origens, comT) : ''; }
+// texto com a(s) unidade(s) que receberam bagaço de Rondon no dia
+function destinosTxt(env, comT){ return env ? unidadesTxt(env.destinos, comT) : ''; }
+function unidadesTxt(porUnidade, comT){
+  const ks = Object.keys(porUnidade || {});
   if(!ks.length) return '';
   if(ks.length === 1 && !comT) return nomeUnidade(ks[0]);
-  return ks.map(k=> nomeUnidade(k) + (comT ? ' ' + fmt(imp.origens[k],1) + ' t' : '')).join(' + ');
+  return ks.map(k=> nomeUnidade(k) + (comT ? ' ' + fmt(porUnidade[k],1) + ' t' : '')).join(' + ');
 }
 // mostra qual unidade está fornecendo bagaço (último dia com recebimento importado)
 function atualizarOrigemAtual(){
@@ -2109,8 +2131,11 @@ function recebidoDia(day, d){
   return s;
 }
 
-// fornecimento de bagaço a outras unidades (saída), somando os turnos digitados
-function fornecidoDia(day){
+// fornecimento de bagaço a outras unidades (saída) de um dia: o total das notas importadas
+// (coleção "envios") vale no lugar da soma digitada por turno; sem importação, usa a soma dos turnos
+function fornecidoDia(day, d){
+  const env = d ? envioByDate[d] : undefined;
+  if(env) return env.total;
   let s = 0;
   ['A','B','C'].forEach(k=>{
     const r = day[k];
@@ -2127,7 +2152,7 @@ function netDia(day, d){
     if(!r) return;
     net += r.conchas * MASSA_CONCHA;
   });
-  return net + recebidoDia(day, d) - fornecidoDia(day);
+  return net + recebidoDia(day, d) - fornecidoDia(day, d);
 }
 
 // ---- Medições de estoque (drone): coleção "medicoes", um documento por data ----
@@ -2200,14 +2225,14 @@ function renderMedicoes(){
        + `<td>${aj === null ? '<span style="color:var(--text-dim)">—</span>' : `<span class="${aj<0?'neg':'pos'}">${fmtSigned(Math.round(aj))} t</span><div class="med-sub">calc. ${fmt(calc,0)} t</div>`}</td>`
        + `<td>${medicoes[d] ? `<button type="button" class="med-del" data-med="${d}" title="Apagar medição">×</button>` : ''}</td></tr>`;
   });
-  h += '</tbody></table><div class="unit">Ajuste = medido − calculado pelas conchas e recebimentos desde a medição anterior.</div>';
+  h += '</tbody></table><div class="unit">Ajuste = medido − calculado pelas conchas, recebimentos e envios desde a medição anterior.</div>';
   el.innerHTML = h;
 }
 
 function renderHistorico(byDate){
   const estimado = computeEstoqueEstimado(byDate);
   syncEstoqueAtualComEstimativa(estimado);
-  const allDates = new Set([...Object.keys(byDate), ...Object.keys(estimado), ...Object.keys(recebByDate)]);
+  const allDates = new Set([...Object.keys(byDate), ...Object.keys(estimado), ...Object.keys(recebByDate), ...Object.keys(envioByDate)]);
   const dates = Array.from(allDates).sort().reverse().slice(0, 21);
   if(!dates.length){ histWrap.innerHTML = '<div class="hist-empty">Nenhum lançamento registrado ainda.</div>'; renderMedicoes(); return; }
   const temEstimativa = Object.keys(estimado).length > 0;
@@ -2229,9 +2254,12 @@ function renderHistorico(byDate){
       : '<span style="color:var(--text-dim)">—</span>';
     const recebidoT = recebidoDia(day, d);
     totalT += recebidoT;
-    const fornT = fornecidoDia(day);
+    const fornT = fornecidoDia(day, d);
     totalT -= fornT;
-    const fornCell = fornT > 0 ? `<span class="neg">−${fmt(fornT,0)} t</span>` : '<span style="color:var(--text-dim)">—</span>';
+    const env = envioByDate[d];
+    const fornCell = fornT > 0
+      ? `<span class="neg">−${fmt(fornT,env ? 2 : 0)} t</span>${env ? ` <span style="color:var(--text-dim);font-size:10px;">(${env.nfs} NF) ${destinosTxt(env)}</span>` : ''}`
+      : '<span style="color:var(--text-dim)">—</span>';
     const imp = recebByDate[d];
     const recebCell = recebidoT > 0
       ? `+${fmt(recebidoT,imp ? 2 : 0)} t${imp && imp.nfs ? ` <span style="color:var(--text-dim);font-size:10px;">(${imp.nfs} NF)</span>` : ''}${origensTxt(imp) ? ` <span style="color:var(--text-dim);font-size:10px;">${origensTxt(imp)}</span>` : ''}`
@@ -2253,7 +2281,7 @@ function renderHistorico(byDate){
 
 function recomputeMedia(){
   const janela = parseInt(document.getElementById('janelaMedia').value) || 3;
-  const todasDatas = new Set([...Object.keys(lastByDate), ...Object.keys(recebByDate)]);
+  const todasDatas = new Set([...Object.keys(lastByDate), ...Object.keys(recebByDate), ...Object.keys(envioByDate)]);
   const dates = Array.from(todasDatas).sort().reverse().slice(0, janela);
   if(dates.length){
     const total = dates.reduce((s,d)=> s + netDia(lastByDate[d] || {}, d), 0);
@@ -2293,7 +2321,16 @@ function applyLancamentoFields(){
       fornInput.value = rec ? (rec.fornecimento || 0) : 0;
     }
   });
+  atualizarEnvioRegistro();
   recalc();
+}
+
+// avisa, no registro diário, quando a data em tela já tem envios importados por nota
+function atualizarEnvioRegistro(){
+  const env = envioByDate[document.getElementById('regData').value];
+  document.getElementById('envioRegistro').textContent = env
+    ? 'Envios importados neste dia: ' + fmt(env.total,2) + ' t em ' + env.nfs + ' NF (' + destinosTxt(env, false) + ')'
+    : '';
 }
 
 if(FB_READY){
@@ -2332,6 +2369,31 @@ if(FB_READY){
       recomputeMedia();
     }, err=>{
       console.error(err);
+    });
+
+  // envios importados (um documento por nota fiscal); o total do dia soma todas as notas
+  db.collection('envios').orderBy('data','desc').limit(1000)
+    .onSnapshot(snap=>{
+      const m = {}, rows = [];
+      snap.forEach(doc=>{
+        const r = doc.data();
+        const ton = Number(r.toneladas) || 0;
+        const dst = String(r.destino || '').toUpperCase();
+        if(!m[r.data]) m[r.data] = { total:0, nfs:0, destinos:{} };
+        m[r.data].total += ton;
+        m[r.data].nfs += 1;
+        if(dst) m[r.data].destinos[dst] = (m[r.data].destinos[dst] || 0) + ton;
+        rows.push({ id: doc.id, data: r.data, nf: String(r.nf || ''), destino: dst, placa: String(r.placa || ''), toneladas: ton });
+      });
+      envioByDate = m;
+      enviosRows = rows.sort((a,b)=> a.data !== b.data ? (a.data < b.data ? 1 : -1) : (Number(b.nf) || 0) - (Number(a.nf) || 0));
+      renderEnvios();
+      atualizarEnvioRegistro();
+      renderHistorico(lastByDate);
+      recomputeMedia();
+    }, err=>{
+      console.error(err);
+      setEnvioStatus(erroEnvioTxt(err, 'ler os envios'), 'err');
     });
 
   // medições de estoque (drone): cada nova medição recalcula o estoque dela em diante
@@ -2616,6 +2678,141 @@ document.getElementById('btnZerarRecebTurno').addEventListener('click', async ()
   }catch(e){ console.error(e); setRecebStatus('Erro ao zerar. Confira as regras do Firestore.','err'); }
 });
 
+// ---- Importação de envios para outras unidades (uma linha por nota fiscal) ----
+const UNIDADE_ESTOQUE = 'RDN';     // só sai deste estoque a nota com esta origem
+const MAX_T_POR_NF = 100;          // acima disso o valor provavelmente está em kg
+const envioTextoEl = document.getElementById('envioTexto');
+const envioStatusEl = document.getElementById('envioStatus');
+function setEnvioStatus(msg, cls){
+  envioStatusEl.textContent = msg;
+  envioStatusEl.className = 'st' + (cls ? ' '+cls : '');
+}
+function erroEnvioTxt(e, acao){
+  return e && e.code === 'permission-denied'
+    ? 'O Firebase recusou ' + acao + '. Falta liberar a coleção "envios" nas regras do Firestore.'
+    : 'Erro ao ' + acao + '. Confira a conexão e a configuração do Firebase.';
+}
+
+function parseEnvios(texto){
+  const rows = [], erros = [], vistas = {};
+  texto.split(/\r?\n/).map(l=>l.trim()).filter(Boolean).forEach((l, i)=>{
+    // tabulação ou ponto e vírgula; se a cópia trocou as tabulações por espaços, separa pelos espaços
+    const p = (/[\t;]/.test(l) ? l.split(/\t|;/) : l.split(/\s+/)).map(x=>x.trim());
+    if(i === 0 && /^data$/i.test(p[0])) return;
+    const erro = motivo => erros.push('linha ' + (i+1) + ' (' + motivo + ')');
+    if(p.length < 6){ erro('faltam colunas'); return; }
+    const data = normDateStr(p[0]);
+    const nf = p[1].replace(/\D/g,'').replace(/^0+/,'');
+    const origem = p[2].toUpperCase().replace(/[^A-Z0-9_-]/g,'');
+    const destino = p[3].toUpperCase().replace(/[^A-Z0-9_-]/g,'');
+    const placa = p[4].toUpperCase().replace(/[^A-Z0-9-]/g,'');
+    const ton = parseNumBR(p[5]);
+    if(!data){ erro('data inválida'); return; }
+    if(!nf){ erro('NF inválida'); return; }
+    if(origem !== UNIDADE_ESTOQUE){ erro('origem ' + (origem || 'vazia') + ', não sai de ' + UNIDADE_ESTOQUE); return; }
+    if(!destino || destino === UNIDADE_ESTOQUE){ erro('destino inválido'); return; }
+    if(ton === null || ton <= 0){ erro('toneladas inválidas'); return; }
+    if(ton > MAX_T_POR_NF){ erro('mais de ' + MAX_T_POR_NF + ' t numa nota, confira se está em kg'); return; }
+    if(vistas[nf]){ erro('NF ' + nf + ' repetida'); return; }
+    vistas[nf] = true;
+    rows.push({ data, nf, origem, destino, placa, toneladas: ton });
+  });
+  return { rows, erros };
+}
+// a NF identifica o envio: reimportar corrige o registro (até a data) em vez de duplicar
+function envioDocId(r){ return `${r.origem}_${r.nf}`; }
+
+document.getElementById('btnImportarEnvio').addEventListener('click', async ()=>{
+  if(!FB_READY){ setEnvioStatus('Configure o Firebase primeiro (veja o aviso no topo).', 'err'); return; }
+  const { rows, erros } = parseEnvios(envioTextoEl.value);
+  const errosTxt = erros.length ? ' Não entraram: ' + erros.join('; ') + '.' : '';
+  if(!rows.length){
+    setEnvioStatus('Nenhuma linha válida. Use: data, NF, origem, destino, placa, toneladas, separados por tabulação.' + errosTxt, 'err');
+    return;
+  }
+  const btn = document.getElementById('btnImportarEnvio');
+  btn.disabled = true;
+  setEnvioStatus('Importando…');
+  try{
+    for(let i=0; i<rows.length; i+=400){
+      const batch = db.batch();
+      rows.slice(i, i+400).forEach(r=>{
+        batch.set(db.collection('envios').doc(envioDocId(r)), {
+          ...r, updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+        });
+      });
+      await batch.commit();
+    }
+    const soma = rows.reduce((s,r)=> s + r.toneladas, 0);
+    setEnvioStatus(`${rows.length} NF importada${rows.length>1?'s':''} ✓ (${fmt(soma,2)} t no total).` + errosTxt, erros.length ? '' : 'ok');
+    envioTextoEl.value = '';
+  }catch(e){
+    console.error(e);
+    setEnvioStatus(erroEnvioTxt(e, 'gravar os envios'), 'err');
+  }finally{
+    btn.disabled = false;
+  }
+});
+
+// lista por nota fiscal, com o total no topo
+function renderEnvios(){
+  const dt = d => String(d || '').split('-').reverse().join('/');
+  const total = enviosRows.reduce((s,r)=> s + r.toneladas, 0);
+  document.getElementById('envioAtual').innerHTML = enviosRows.length
+    ? `<b>${enviosRows.length} NF de envio lançada${enviosRows.length>1?'s':''}: ${fmt(total,2)} t (última em ${dt(enviosRows[0].data)})</b>` : '';
+  const el = document.getElementById('envioLista');
+  if(!enviosRows.length){ el.innerHTML = '<div class="hist-empty">Nenhum envio importado ainda.</div>'; return; }
+  const txt = s => String(s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  el.innerHTML = '<table class="hist"><thead><tr><th>Data</th><th>NF</th><th>Destino</th><th>Placa</th><th>Toneladas</th><th></th></tr></thead><tbody>'
+    + enviosRows.map(r=> `<tr><td class="date">${txt(dt(r.data))}</td><td>${txt(r.nf)}</td><td>${txt(nomeUnidade(r.destino))}</td><td>${txt(r.placa || '—')}</td><td class="neg">−${fmt(r.toneladas,2)} t</td>`
+      + `<td><button type="button" class="med-del" data-envio="${txt(r.id)}" title="Apagar esta NF">×</button></td></tr>`).join('')
+    + '</tbody></table>';
+}
+renderEnvios();
+document.getElementById('envioLista').addEventListener('click', async ev=>{
+  const b = ev.target.closest('[data-envio]');
+  if(!b || !FB_READY) return;
+  const r = enviosRows.find(x=> x.id === b.dataset.envio);
+  if(!r || !confirm('Apagar o envio da NF ' + r.nf + ' (' + fmt(r.toneladas,2) + ' t)? O estoque é recalculado na hora.')) return;
+  try{ await db.collection('envios').doc(r.id).delete(); setEnvioStatus('NF ' + r.nf + ' apagada.', 'ok'); }
+  catch(e){ console.error(e); setEnvioStatus(erroEnvioTxt(e, 'apagar o envio'), 'err'); }
+});
+
+// ---- Backup e exclusão da coleção "envios" (somente ela) ----
+async function lerTodosEnvios(){
+  const snap = await db.collection('envios').get();
+  return snap.docs.map(d=>({ id:d.id, ...d.data() }));
+}
+document.getElementById('btnBackupEnvio').addEventListener('click', async ()=>{
+  if(!FB_READY){ setEnvioStatus('Firebase não configurado','err'); return; }
+  try{
+    setEnvioStatus('Gerando backup…');
+    const docs = await lerTodosEnvios();
+    const blob = new Blob([JSON.stringify(docs.map(d=>{ const o={...d}; delete o.updatedAt; return o; }),null,1)],{type:'application/json'});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'backup-envios-' + new Date().toISOString().slice(0,10) + '.json';
+    a.click();
+    setEnvioStatus(docs.length + ' registros exportados ✓','ok');
+  }catch(e){ console.error(e); setEnvioStatus(erroEnvioTxt(e, 'exportar o backup'),'err'); }
+});
+document.getElementById('btnApagarEnvio').addEventListener('click', async ()=>{
+  if(!FB_READY){ setEnvioStatus('Firebase não configurado','err'); return; }
+  try{
+    const docs = await lerTodosEnvios();
+    if(!docs.length){ setEnvioStatus('A coleção de envios já está vazia.','ok'); return; }
+    const r = prompt('Isto apaga ' + docs.length + ' registros da coleção "envios" (só ela). Lançamentos de conchas, recebimentos e KPIs não são alterados.\n\nRecomendado exportar o backup antes.\n\nDigite APAGAR para confirmar:');
+    if(r !== 'APAGAR'){ setEnvioStatus('Exclusão cancelada.'); return; }
+    setEnvioStatus('Apagando…');
+    for(let k=0;k<docs.length;k+=400){
+      const batch = db.batch();
+      docs.slice(k,k+400).forEach(d=> batch.delete(db.collection('envios').doc(d.id)));
+      await batch.commit();
+    }
+    setEnvioStatus(docs.length + ' registros apagados ✓','ok');
+  }catch(e){ console.error(e); setEnvioStatus(erroEnvioTxt(e, 'apagar os envios'),'err'); }
+});
+
 /* expõe o recalc desta aba para o botão de tema global poder
    redesenhar o gráfico SVG quando o tema mudar */
 window.__projRedraw = recalc;
@@ -2635,10 +2832,11 @@ function buildResumoWhatsapp(){
   const cc = n => (Math.abs(n) === 1 ? 'concha' : 'conchas');
   const ddmmReg = r.dataReg ? r.dataReg.split('-').reverse().slice(0,2).join('/') : '';
   const impDia = r.dataReg ? recebByDate[r.dataReg] : undefined;
+  const envDia = r.dataReg ? envioByDate[r.dataReg] : undefined;
   const linhasTurno = r.turnos.map(x=>{
     let l = `• Turno ${x.t}: *${sgn(x.conchas)}${fmt(Math.abs(x.conchas),0)} ${cc(x.conchas)}*`;
     if(!impDia && x.receb > 0) l += ` · recebido ${fmt(x.receb,0)} t`;
-    if(x.forn > 0) l += ` · fornecido ${fmt(x.forn,0)} t`;
+    if(!envDia && x.forn > 0) l += ` · fornecido ${fmt(x.forn,0)} t`;
     return l;
   }).join('\n');
   const saldoConchas = r.turnos.reduce((s,x)=> s + x.conchas, 0);
@@ -2649,7 +2847,7 @@ function buildResumoWhatsapp(){
 
   // saldo atual = saldo anterior + recebido + saldo de conchas (valores do registro diário em tela)
   const recebidoDiaT = impDia ? impDia.total : r.turnos.reduce((s,x)=> s + x.receb, 0);
-  const fornecidoDiaT = r.turnos.reduce((s,x)=> s + x.forn, 0);
+  const fornecidoDiaT = envDia ? envDia.total : r.turnos.reduce((s,x)=> s + x.forn, 0);
   const diaAnt = (function(iso){
     if(!iso) return null;
     const d = new Date(iso + 'T00:00:00');
@@ -2666,7 +2864,8 @@ function buildResumoWhatsapp(){
       + `Saldo anterior (${ddmmAnt}): ${fmt(anterior,1)} t\n`
       + `+ Recebido de outras unidades: ${fmt(recebidoDiaT,1)} t${impDia && impDia.nfs ? ' (' + impDia.nfs + ' NF)' : ''}\n`
       + (origensTxt(impDia, true) ? `Origem: ${origensTxt(impDia, true)}\n` : '')
-      + (fornecidoDiaT > 0 ? `− Fornecido a outras unidades: ${fmt(fornecidoDiaT,1)} t\n` : '')
+      + (fornecidoDiaT > 0 ? `− Fornecido a outras unidades: ${fmt(fornecidoDiaT,1)} t${envDia ? ' (' + envDia.nfs + ' NF)' : ''}\n` : '')
+      + (destinosTxt(envDia, true) ? `Destino: ${destinosTxt(envDia, true)}\n` : '')
       + `${saldoConchasT < 0 ? '−' : '+'} Saldo de conchas: ${fmt(Math.abs(saldoConchasT),1)} t\n`
       + `= *Saldo atual: ${fmt(atualCalc,1)} t*\n\n`;
   } else {
